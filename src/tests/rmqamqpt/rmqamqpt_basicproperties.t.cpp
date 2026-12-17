@@ -15,8 +15,11 @@
 
 #include <rmqamqp_framer.h>
 #include <rmqamqpt_basicproperties.h>
+#include <rmqamqpt_fieldvalue.h>
+#include <rmqamqpt_types.h>
 #include <rmqamqpt_writer.h>
 #include <rmqt_properties.h>
+#include <rmqtestutil_nestedfieldtable.h>
 
 #include <ball_log.h>
 
@@ -43,7 +46,7 @@ void encodeDecode(rmqamqpt::BasicProperties& basicProps)
     BALL_LOG_INFO << "datasize: " << data.size();
 
     EXPECT_THAT(basicProps.decode(&basicProps, data.begin(), data.size()),
-                Eq(true));
+                Eq(rmqamqpt::Types::DECODED));
 }
 
 } // namespace
@@ -560,9 +563,37 @@ TEST(Methods_BasicProperties, TruncatedScalarPropertiesFailToDecode)
         rmqamqpt::BasicProperties basicProps;
         EXPECT_THAT(
             rmqamqpt::BasicProperties::decode(&basicProps, data, sizeof(data)),
-            Eq(false))
+            Eq(rmqamqpt::Types::MALFORMED))
             << "flags: " << flags[i];
     }
+}
+
+TEST(Methods_BasicProperties, OutOfRangeTimestampKeepsOtherProperties)
+{
+    // A timestamp in milliseconds is out of range read as seconds. The
+    // properties either side of it must survive. The encoder cannot
+    // express this, so the property block is written by hand.
+    const uint16_t flags = 0x0080 | 0x0040 | 0x0008;
+
+    bsl::vector<uint8_t> data;
+    rmqamqpt::Writer writer(&data);
+    rmqamqpt::Types::write(writer, bdlb::BigEndianUint16::make(flags));
+    rmqamqpt::Types::encodeShortString(writer, "mid");
+    rmqamqpt::Types::write(writer, bdlb::BigEndianInt64::make(1795442484034LL));
+    rmqamqpt::Types::encodeShortString(writer, "app");
+
+    rmqamqpt::BasicProperties basicProps;
+    EXPECT_THAT(rmqamqpt::BasicProperties::decode(
+                    &basicProps, data.data(), data.size()),
+                Eq(rmqamqpt::Types::DECODED));
+
+    EXPECT_FALSE(basicProps.timestamp());
+
+    ASSERT_TRUE(basicProps.messageId());
+    EXPECT_THAT(basicProps.messageId().value(), Eq("mid"));
+
+    ASSERT_TRUE(basicProps.appId());
+    EXPECT_THAT(basicProps.appId().value(), Eq("app"));
 }
 
 TEST(Methods_BasicProperties, TruncatedHeaderTableLengthFailsToDecode)
@@ -573,7 +604,7 @@ TEST(Methods_BasicProperties, TruncatedHeaderTableLengthFailsToDecode)
     rmqamqpt::BasicProperties basicProps;
     EXPECT_THAT(
         rmqamqpt::BasicProperties::decode(&basicProps, data, sizeof(data)),
-        Eq(false));
+        Eq(rmqamqpt::Types::MALFORMED));
 }
 
 TEST(Methods_BasicProperties, TruncatedFlagsFailToDecode)
@@ -582,8 +613,31 @@ TEST(Methods_BasicProperties, TruncatedFlagsFailToDecode)
 
     rmqamqpt::BasicProperties basicProps;
     EXPECT_THAT(rmqamqpt::BasicProperties::decode(&basicProps, data, 0),
-                Eq(false));
+                Eq(rmqamqpt::Types::MALFORMED));
     EXPECT_THAT(
         rmqamqpt::BasicProperties::decode(&basicProps, data, sizeof(data)),
-        Eq(false));
+        Eq(rmqamqpt::Types::MALFORMED));
+}
+
+TEST(Methods_BasicProperties, HeadersBeyondMaximumDepthKeepOtherProperties)
+{
+    rmqt::Properties properties;
+    properties.headers = rmqtestutil::makeNestedFieldTable(
+        rmqamqpt::FieldValueUtil::maxNestingDepth() + 1);
+    properties.messageId = "message-id";
+
+    bsl::vector<uint8_t> data;
+    rmqamqpt::Writer writer(&data);
+    rmqamqpt::BasicProperties::encode(writer,
+                                      rmqamqpt::BasicProperties(properties));
+
+    rmqamqpt::BasicProperties basicProps;
+    EXPECT_THAT(rmqamqpt::BasicProperties::decode(
+                    &basicProps, data.data(), data.size()),
+                Eq(rmqamqpt::Types::NESTED_TOO_DEEP));
+
+    ASSERT_TRUE(basicProps.headers());
+    EXPECT_TRUE(basicProps.headers().value()->empty());
+    ASSERT_TRUE(basicProps.messageId());
+    EXPECT_THAT(basicProps.messageId().value(), Eq("message-id"));
 }

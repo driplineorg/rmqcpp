@@ -20,6 +20,7 @@
 #include <rmqt_properties.h>
 
 #include <bdlb_guid.h>
+#include <bsls_deprecatefeature.h>
 
 #include <bsl_cstddef.h>
 #include <bsl_memory.h>
@@ -29,6 +30,8 @@
 
 namespace BloombergLP {
 namespace rmqt {
+
+struct MessageInternal;
 
 /// \brief An AMQP content message
 ///
@@ -67,14 +70,25 @@ class Message {
     Message(const bsl::shared_ptr<const bsl::vector<uint8_t> >& rawData,
             const rmqt::Properties& properties);
 
-    /// \brief Message GUID
+    /// \deprecated Use `messageId()`.
+    /// \brief This library's internal identifier for the message
+    ///
+    /// Not meaningful to callers and unrelated to `messageId()`. It used to
+    /// equal `messageId()` when the caller supplied a GUID string, which is
+    /// no longer the case.
+    ///
     /// \return A globally unique identifier of the message
+    BSLS_DEPRECATE_FEATURE("rmq",
+                           "Message::guid",
+                           "use messageId(), or stream the message")
     const bdlb::Guid& guid() const { return d_guid; }
 
-    /// \brief Message id
+    /// \brief Message id, empty if the message has none
     const bsl::string& messageId() const
     {
-        return d_properties.messageId.value();
+        return d_properties.messageId.has_value()
+                   ? d_properties.messageId.value()
+                   : s_noMessageId;
     }
 
     const bsl::shared_ptr<rmqt::FieldTable>& headers() const
@@ -122,6 +136,18 @@ class Message {
     }
 
   private:
+    friend struct MessageInternal;
+
+    /// Construct with `guid` rather than generating one. For
+    /// `MessageInternal`, which is what the extra parameter distinguishes
+    /// this from the public overload above.
+    Message(const bsl::shared_ptr<const bsl::vector<uint8_t> >& rawData,
+            const rmqt::Properties& properties,
+            const bdlb::Guid& guid);
+
+    /// Returned by `messageId()` when the properties carry none
+    static const bsl::string s_noMessageId;
+
     bdlb::Guid d_guid;
     bsl::shared_ptr<const bsl::vector<uint8_t> > d_message;
     Properties d_properties;

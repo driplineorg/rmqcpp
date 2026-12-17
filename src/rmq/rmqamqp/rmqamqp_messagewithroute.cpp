@@ -15,6 +15,8 @@
 
 #include <rmqamqp_messagewithroute.h>
 
+#include <rmqt_messageinternal.h>
+
 #include <rmqt_message.h>
 
 #include <bsl_ostream.h>
@@ -39,6 +41,11 @@ MessageWithRoute::MessageWithRoute(const rmqt::Message& msg,
 {
 }
 
+const bdlb::Guid MessageWithRoute::guid() const
+{
+    return rmqt::MessageInternal::guid(d_message);
+}
+
 bsl::ostream& operator<<(bsl::ostream& os,
                          const rmqamqp::MessageWithRoute& message)
 {
@@ -49,6 +56,7 @@ bsl::ostream& operator<<(bsl::ostream& os,
 
     os << "Message = [ "
        << "guid: " << message.guid()
+       << ", messageId: " << message.message().messageId()
        << ", message-size: " << message.payloadSize()
        << ", routing-key: " << message.routingKey()
        << ", mandatory: " << mandatoryFlag << " ]";

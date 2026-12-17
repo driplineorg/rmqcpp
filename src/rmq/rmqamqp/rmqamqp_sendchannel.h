@@ -24,9 +24,12 @@
 #include <rmqt_confirmresponse.h>
 #include <rmqt_message.h>
 
+#include <bdlb_guid.h>
+
 #include <bsl_functional.h>
 #include <bsl_map.h>
 #include <bsl_memory.h>
+#include <bsl_optional.h>
 #include <bsl_ostream.h>
 #include <bsl_queue.h>
 #include <bsl_string.h>
@@ -49,7 +52,8 @@ class SendChannel : public Channel {
                 const bsl::shared_ptr<rmqp::MetricPublisher>& metricPublisher,
                 const bsl::string& vhost,
                 const bsl::shared_ptr<rmqio::Timer>& hungProgressTimer,
-                const HungChannelCallback& connErrorCb);
+                const HungChannelCallback& connErrorCb,
+                const PermanentlyClosedCallback& onPermanentlyClosed);
 
     virtual ~SendChannel();
 
@@ -81,6 +85,11 @@ class SendChannel : public Channel {
     void processConfirmMethod(const rmqamqpt::ConfirmMethod& confirm)
         BSLS_KEYWORD_OVERRIDE;
     void processMessage(const rmqt::Message& message) BSLS_KEYWORD_OVERRIDE;
+    void processOversizeMessage(const OversizeMessage& message)
+        BSLS_KEYWORD_OVERRIDE;
+
+    bool recordReturnedMessage(const bsl::optional<bdlb::Guid>& published,
+                               MessageWithRoute* storedMessage);
 
     void onReset() BSLS_KEYWORD_OVERRIDE;
     void onFlowAllowed() BSLS_KEYWORD_OVERRIDE;
@@ -104,6 +113,10 @@ class SendChannel : public Channel {
     void
     callbackMessages(const MessageStore<MessageWithRoute>::MessageList& confs,
                      const rmqt::ConfirmResponse& confirmResponse);
+
+    /// Fail every outstanding publish through its confirm callback and
+    /// report the cause through the error callback
+    void failOutstandingPublishes();
 
     const char* channelType() const BSLS_KEYWORD_OVERRIDE;
 

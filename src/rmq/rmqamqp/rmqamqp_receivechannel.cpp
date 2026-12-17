@@ -396,6 +396,7 @@ ReceiveChannel::ReceiveChannel(
     const bsl::shared_ptr<rmqt::ConsumerAckQueue>& ackQueue,
     const bsl::shared_ptr<rmqio::Timer>& hungProgressTimer,
     const HungChannelCallback& connErrorCb,
+    const PermanentlyClosedCallback& onPermanentlyClosed,
     const bool channelPausedOnOpen)
 : Channel(topology,
           messageSender,
@@ -403,7 +404,8 @@ ReceiveChannel::ReceiveChannel(
           metricPublisher,
           vhost,
           hungProgressTimer,
-          connErrorCb)
+          connErrorCb,
+          onPermanentlyClosed)
 , d_consumerConfig(consumerConfig)
 , d_consumer()
 , d_nextMessage()
@@ -1022,6 +1024,48 @@ void ReceiveChannel::processMessage(const rmqt::Message& message)
     }
 }
 
+void ReceiveChannel::processOversizeMessage(const OversizeMessage& message)
+{
+    if (!d_nextMessage) {
+        BALL_LOG_ERROR << "Unexpected Content";
+        close(rmqamqpt::Constants::UNEXPECTED_FRAME, "Expected BasicDeliver");
+        return;
+    }
+
+    const uint64_t deliveryTag = d_nextMessage->deliveryTag();
+    if (!d_messageStore.insert(
+            deliveryTag,
+            rmqt::Message(bsl::make_shared<bsl::vector<uint8_t> >(),
+                          message.properties()))) {
+        close(rmqamqpt::Constants::NOT_ALLOWED, "Duplicate DeliveryTag");
+        return;
+    }
+
+    if (!d_consumer ||
+        d_consumer->consumerTag() != d_nextMessage->consumerTag()) {
+        close(rmqamqpt::Constants::NOT_FOUND, "Invalid ConsumerTag");
+        return;
+    }
+
+    BALL_LOG_ERROR << "Rejecting delivery " << deliveryTag
+                   << " without requeue on " << channelDebugName() << ": "
+                   << message;
+    d_metricPublisher->publishCounter(
+        "oversized_messages_rejected", 1, getMetricTags());
+
+    bsl::vector<rmqt::ConsumerAck> acks(
+        1,
+        rmqt::ConsumerAck(rmqt::Envelope(deliveryTag,
+                                         lifetimeId(),
+                                         d_nextMessage->consumerTag(),
+                                         d_nextMessage->exchange(),
+                                         d_nextMessage->routingKey(),
+                                         d_nextMessage->redelivered()),
+                          rmqt::ConsumerAck::REJECT_REQUEUE_FALSE));
+    d_nextMessage.reset();
+    d_multipleAckHandler.process(acks);
+}
+
 void ReceiveChannel::failPendingResume(const bsl::string& reason)
 {
     if (d_consumeFuturePair) {
@@ -1137,11 +1181,38 @@ void ReceiveChannel::sendAckOrNack(const rmqamqpt::BasicMethod& basicMethod,
                                    uint64_t deliveryTag,
                                    bool multiple)
 {
+    const bsl::weak_ptr<ReceiveChannel> weakSelf =
+        bsl::static_pointer_cast<ReceiveChannel>(weak_from_this().lock());
+
     writeMessage(Message(rmqamqpt::Method(basicMethod)),
-                 bdlf::BindUtil::bind(&ReceiveChannel::removeMessagesFromStore,
-                                      this,
+                 bdlf::BindUtil::bind(&ReceiveChannel::onAckOrNackWritten,
+                                      weakSelf,
+                                      lifetimeId(),
                                       deliveryTag,
                                       multiple));
+}
+
+void ReceiveChannel::onAckOrNackWritten(
+    const bsl::weak_ptr<ReceiveChannel>& weakSelf,
+    size_t ackLifetimeId,
+    uint64_t deliveryTag,
+    bool multiple)
+{
+    bsl::shared_ptr<ReceiveChannel> self = weakSelf.lock();
+    if (!self) {
+        BALL_LOG_TRACE << "Ack/nack write completed after channel destroyed";
+        return;
+    }
+
+    if (self->lifetimeId() != ackLifetimeId) {
+        BALL_LOG_DEBUG << "Ignoring ack/nack written in channel lifetime "
+                       << ackLifetimeId << ", current lifetime is "
+                       << self->lifetimeId()
+                       << ". Delivery tag: " << deliveryTag;
+        return;
+    }
+
+    self->removeMessagesFromStore(deliveryTag, multiple);
 }
 
 void ReceiveChannel::processFailures()

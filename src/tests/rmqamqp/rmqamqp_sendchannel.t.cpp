@@ -22,10 +22,14 @@
 #include <rmqio_retryhandler.h>
 #include <rmqt_confirmresponse.h>
 #include <rmqt_exchange.h>
+#include <rmqt_fieldvalue.h>
 #include <rmqt_message.h>
+#include <rmqt_messageinternal.h>
+#include <rmqt_properties.h>
 #include <rmqtestutil_mockmetricpublisher.h>
 #include <rmqtestutil_mockretryhandler.t.h>
 
+#include <bdlb_guidutil.h>
 #include <bdlf_bind.h>
 #include <bsl_functional.h>
 #include <bsl_memory.h>
@@ -39,12 +43,21 @@ using namespace BloombergLP;
 using namespace ::testing;
 
 namespace {
-
 const char* TEST_VHOST = "vhostname";
 
 void noopHungCallback() {}
+void noopPermanentlyClosedCallback(const rmqamqp::Channel&) {}
 
 void noopHungTimerCallback(rmqio::Timer::InterruptReason) {}
+
+void recordError(bsl::string* outText,
+                 int* outCode,
+                 const bsl::string& text,
+                 int code)
+{
+    *outText = text;
+    *outCode = code;
+}
 
 class MockConfirm {
   public:
@@ -111,6 +124,15 @@ class SendChannelTestsBase : public rmqamqp::ChannelTests {
         EXPECT_THAT(sc.state(), Eq(rmqamqp::Channel::READY));
     }
 
+    /// The message as it goes on the wire, carrying the guid header
+    ///
+    /// The channel stamps only the copy it builds a frame from, so this is
+    /// not what the store holds nor what the confirm callback hands back.
+    static rmqt::Message asPublished(const rmqt::Message& message)
+    {
+        return rmqt::MessageInternal::onWire(message);
+    }
+
     void publishMessage(rmqamqp::SendChannel& sc, const rmqt::Message& msg)
     {
         expectMessages(msg, 1);
@@ -132,8 +154,9 @@ class SendChannelTestsBase : public rmqamqp::ChannelTests {
         sc.processReceived(rmqamqp::Message(rmqamqpt::Method(
             rmqamqpt::BasicMethod(rmqamqpt::BasicAck(deliveryTag, multiple)))));
     }
-    void expectMessageNotPublished(rmqt::Message message)
+    void expectMessageNotPublished(rmqt::Message messageIn)
     {
+        const rmqt::Message message = asPublished(messageIn);
         EXPECT_CALL(
             d_callback,
             onAsyncWrite(
@@ -151,8 +174,9 @@ class SendChannelTestsBase : public rmqamqp::ChannelTests {
     }
 
     void
-    expectMessages(rmqt::Message message, size_t count, bool mandatory = true)
+    expectMessages(rmqt::Message messageIn, size_t count, bool mandatory = true)
     {
+        const rmqt::Message message = asPublished(messageIn);
         EXPECT_CALL(
             d_callback,
             onAsyncWrite(Pointee(rmqamqp::MessageEq(rmqamqp::Message(
@@ -213,9 +237,18 @@ class SendChannelTestsBase : public rmqamqp::ChannelTests {
             rmqamqp::Message(rmqamqpt::Method(rmqamqpt::BasicMethod(
                 rmqamqpt::BasicNack(deliveryTag, multiple)))));
     }
-    void receiveMessage(rmqamqp::SendChannel& sc, const rmqt::Message& msg)
+    /// Rebuilt from the wire properties, as `rmqamqp::ContentMaker` does,
+    /// with a guid of its own. Handing back the published object would let
+    /// correlation pass on identity rather than on the header.
+    void receiveReturnedContent(rmqamqp::SendChannel& sc,
+                                const rmqt::Message& sent)
     {
-        sc.processReceived(rmqamqp::Message(msg));
+        const rmqt::Message onWire = asPublished(sent);
+        sc.processReceived(rmqamqp::Message(rmqt::MessageInternal::rebuild(
+            bsl::make_shared<bsl::vector<uint8_t> >(
+                onWire.payload(), onWire.payload() + onWire.payloadSize()),
+            onWire.properties(),
+            bdlb::GuidUtil::generate())));
     }
     void receiveReturn(rmqamqp::SendChannel& sc,
                        const rmqamqpt::Constants::AMQPReplyCode replyCode,
@@ -243,7 +276,8 @@ class SendChannelTests : public SendChannelTestsBase {
           d_metricPublisher,
           TEST_VHOST,
           d_timerFactory->createWithCallback(&noopHungTimerCallback),
-          &noopHungCallback))
+          &noopHungCallback,
+          &noopPermanentlyClosedCallback))
     {
         d_sendChannel->setCallback(d_onConfirm);
         ON_CALL(d_callback, onAsyncWrite(_, _))
@@ -279,6 +313,52 @@ TEST_F(SendChannelTests, PublishMessage)
     rmqt::Message message;
 
     publishMessage(*d_sendChannel, message);
+}
+
+TEST_F(SendChannelTests, PublishWritesTheStampedCopyAndLeavesTheCallersAlone)
+{
+    startupExpectations(*d_sendChannel);
+
+    const bsl::string data("payload");
+    const bsl::shared_ptr<bsl::vector<uint8_t> > rawData =
+        bsl::make_shared<bsl::vector<uint8_t> >(data.begin(), data.end());
+
+    rmqt::Message message(rawData);
+    message.properties().messageId = "";
+
+    const bsl::string guid =
+        bdlb::GuidUtil::guidToString(rmqt::MessageInternal::guid(message));
+
+    // Spelled out rather than built with `onWire`, so this fails if the
+    // channel ever writes the copy the caller gave it
+    rmqt::Properties wire;
+    wire.deliveryMode           = rmqt::DeliveryMode::PERSISTENT;
+    wire.messageId              = guid;
+    wire.headers                = bsl::make_shared<rmqt::FieldTable>();
+    (*wire.headers)["sdk.guid"] = bsl::string(guid);
+
+    EXPECT_CALL(
+        d_callback,
+        onAsyncWrite(
+            Pointee(rmqamqp::MessageEq(rmqamqp::Message(
+                rmqamqpt::Method(rmqamqpt::BasicMethod(rmqamqpt::BasicPublish(
+                    d_exchange->name(), d_routingKey, true, false)))))),
+            _))
+        .Times(1)
+        .WillRepeatedly(InvokeArgument<1>());
+
+    EXPECT_CALL(d_callback,
+                onAsyncWrite(Pointee(rmqamqp::MessageEq(rmqamqp::Message(
+                                 rmqt::Message(rawData, wire)))),
+                             _))
+        .Times(1)
+        .WillRepeatedly(InvokeArgument<1>());
+
+    d_sendChannel->publishMessage(
+        message, d_routingKey, rmqt::Mandatory::RETURN_UNROUTABLE);
+
+    EXPECT_THAT(message.messageId(), Eq(""));
+    EXPECT_FALSE(message.properties().headers);
 }
 
 TEST_F(SendChannelTests, AckReceivedRemovesMessageFromStore)
@@ -327,7 +407,9 @@ TEST_F(SendChannelTests, BasicReturnReceivedRemovesMessageFromStore)
 {
     startupExpectations(*d_sendChannel);
 
-    rmqt::Message msg;
+    const bsl::string data("payload");
+    const rmqt::Message msg(
+        bsl::make_shared<bsl::vector<uint8_t> >(data.begin(), data.end()));
 
     publishMessage(*d_sendChannel, msg);
 
@@ -343,17 +425,349 @@ TEST_F(SendChannelTests, BasicReturnReceivedRemovesMessageFromStore)
         .Times(1);
 
     receiveReturn(*d_sendChannel, replyCode, replyText);
-    receiveMessage(*d_sendChannel, msg);
+    receiveReturnedContent(*d_sendChannel, msg);
     receiveAck(*d_sendChannel, 1);
 
     EXPECT_THAT(d_sendChannel->inFlight(), Eq(0));
+}
+
+TEST_F(SendChannelTests, BasicReturnCorrelatesWhenMessageIdIsNotAGuid)
+{
+    startupExpectations(*d_sendChannel);
+
+    const bsl::string data("payload");
+    const rmqt::Message msg(
+        bsl::make_shared<bsl::vector<uint8_t> >(data.begin(), data.end()),
+        "position-1.100.200");
+
+    publishMessage(*d_sendChannel, msg);
+
+    EXPECT_THAT(d_sendChannel->inFlight(), Eq(1));
+
+    const rmqamqpt::Constants::AMQPReplyCode replyCode =
+        rmqamqpt::Constants::NO_ROUTE;
+    const bsl::string replyText = "no-route";
+
+    EXPECT_CALL(
+        d_mockConfirm,
+        conf(msg, d_routingKey, rmqt::ConfirmResponse(replyCode, replyText)))
+        .Times(1);
+
+    receiveReturn(*d_sendChannel, replyCode, replyText);
+    receiveReturnedContent(*d_sendChannel, msg);
+    receiveAck(*d_sendChannel, 1);
+
+    EXPECT_THAT(d_sendChannel->state(), Eq(rmqamqp::Channel::READY));
+    EXPECT_THAT(d_sendChannel->inFlight(), Eq(0));
+}
+
+TEST_F(SendChannelTests, BasicReturnCorrelatesWhenMessageIdIsAGuid)
+{
+    startupExpectations(*d_sendChannel);
+
+    const bsl::string data("payload");
+    const rmqt::Message msg(
+        bsl::make_shared<bsl::vector<uint8_t> >(data.begin(), data.end()),
+        bdlb::GuidUtil::guidToString(bdlb::GuidUtil::generate()));
+
+    publishMessage(*d_sendChannel, msg);
+
+    const rmqamqpt::Constants::AMQPReplyCode replyCode =
+        rmqamqpt::Constants::NO_ROUTE;
+    const bsl::string replyText = "no-route";
+
+    EXPECT_CALL(
+        d_mockConfirm,
+        conf(msg, d_routingKey, rmqt::ConfirmResponse(replyCode, replyText)))
+        .Times(1);
+
+    receiveReturn(*d_sendChannel, replyCode, replyText);
+    receiveReturnedContent(*d_sendChannel, msg);
+    receiveAck(*d_sendChannel, 1);
+
+    EXPECT_THAT(d_sendChannel->state(), Eq(rmqamqp::Channel::READY));
+    EXPECT_THAT(d_sendChannel->inFlight(), Eq(0));
+}
+
+TEST_F(SendChannelTests, BasicReturnCorrelatesWhenNoMessageIdIsGiven)
+{
+    startupExpectations(*d_sendChannel);
+
+    const bsl::string data("payload");
+    const rmqt::Message msg(
+        bsl::make_shared<bsl::vector<uint8_t> >(data.begin(), data.end()));
+
+    publishMessage(*d_sendChannel, msg);
+
+    const rmqamqpt::Constants::AMQPReplyCode replyCode =
+        rmqamqpt::Constants::NO_ROUTE;
+    const bsl::string replyText = "no-route";
+
+    EXPECT_CALL(
+        d_mockConfirm,
+        conf(msg, d_routingKey, rmqt::ConfirmResponse(replyCode, replyText)))
+        .Times(1);
+
+    receiveReturn(*d_sendChannel, replyCode, replyText);
+    receiveReturnedContent(*d_sendChannel, msg);
+    receiveAck(*d_sendChannel, 1);
+
+    EXPECT_THAT(d_sendChannel->state(), Eq(rmqamqp::Channel::READY));
+    EXPECT_THAT(d_sendChannel->inFlight(), Eq(0));
+}
+
+TEST_F(SendChannelTests, BasicReturnCorrelatesAfterTheHeaderTableIsReplaced)
+{
+    startupExpectations(*d_sendChannel);
+
+    const bsl::string data("payload");
+    rmqt::Message msg(
+        bsl::make_shared<bsl::vector<uint8_t> >(data.begin(), data.end()),
+        "position-1.100.200");
+
+    msg.properties().headers = bsl::make_shared<rmqt::FieldTable>();
+    (*msg.properties().headers)["theirs"] = bsl::string("value");
+
+    publishMessage(*d_sendChannel, msg);
+
+    EXPECT_THAT(d_sendChannel->inFlight(), Eq(1));
+
+    // The replaced table reaches the wire with the guid header added to it,
+    // while the application's own message keeps only its own header
+    ASSERT_THAT(asPublished(msg).headers()->size(), Eq(2u));
+    ASSERT_THAT(msg.headers()->size(), Eq(1u));
+
+    const rmqamqpt::Constants::AMQPReplyCode replyCode =
+        rmqamqpt::Constants::NO_ROUTE;
+    const bsl::string replyText = "no-route";
+
+    EXPECT_CALL(
+        d_mockConfirm,
+        conf(msg, d_routingKey, rmqt::ConfirmResponse(replyCode, replyText)))
+        .Times(1);
+
+    receiveReturn(*d_sendChannel, replyCode, replyText);
+    receiveReturnedContent(*d_sendChannel, msg);
+    receiveAck(*d_sendChannel, 1);
+
+    EXPECT_THAT(d_sendChannel->state(), Eq(rmqamqp::Channel::READY));
+    EXPECT_THAT(d_sendChannel->inFlight(), Eq(0));
+}
+
+TEST_F(SendChannelTests, BasicReturnCorrelatesWhenMessageIdIsRepeated)
+{
+    startupExpectations(*d_sendChannel);
+
+    const bsl::string data("payload");
+    const rmqt::Message first(
+        bsl::make_shared<bsl::vector<uint8_t> >(data.begin(), data.end()),
+        "position-1.100.200");
+    const rmqt::Message second(
+        bsl::make_shared<bsl::vector<uint8_t> >(data.begin(), data.end()),
+        "position-1.100.200");
+
+    ASSERT_THAT(rmqt::MessageInternal::guid(first),
+                Ne(rmqt::MessageInternal::guid(second)));
+
+    publishMessage(*d_sendChannel, first);
+    publishMessage(*d_sendChannel, second);
+
+    EXPECT_THAT(d_sendChannel->inFlight(), Eq(2));
+
+    const rmqamqpt::Constants::AMQPReplyCode replyCode =
+        rmqamqpt::Constants::NO_ROUTE;
+    const bsl::string replyText = "no-route";
+
+    Sequence seq;
+
+    EXPECT_CALL(d_mockConfirm,
+                conf(first,
+                     d_routingKey,
+                     rmqt::ConfirmResponse(rmqt::ConfirmResponse::ACK)))
+        .Times(1)
+        .InSequence(seq);
+
+    EXPECT_CALL(
+        d_mockConfirm,
+        conf(second, d_routingKey, rmqt::ConfirmResponse(replyCode, replyText)))
+        .Times(1)
+        .InSequence(seq);
+
+    receiveReturn(*d_sendChannel, replyCode, replyText);
+    receiveReturnedContent(*d_sendChannel, second);
+    receiveAck(*d_sendChannel, 2, true);
+
+    EXPECT_THAT(d_sendChannel->state(), Eq(rmqamqp::Channel::READY));
+    EXPECT_THAT(d_sendChannel->inFlight(), Eq(0));
+}
+
+TEST_F(SendChannelTests, UnmatchedReturnFailsPublishesInsteadOfResending)
+{
+    startupExpectations(*d_sendChannel);
+
+    const bsl::string data("payload");
+    const rmqt::Message msg(
+        bsl::make_shared<bsl::vector<uint8_t> >(data.begin(), data.end()),
+        "position-1.100.200");
+
+    publishMessage(*d_sendChannel, msg);
+    EXPECT_THAT(d_sendChannel->inFlight(), Eq(1));
+
+    const bsl::string otherData("something else");
+    const rmqt::Message unknown(bsl::make_shared<bsl::vector<uint8_t> >(
+                                    otherData.begin(), otherData.end()),
+                                "position-9.900.900");
+    ASSERT_THAT(rmqt::MessageInternal::guid(unknown),
+                Ne(rmqt::MessageInternal::guid(msg)));
+
+    EXPECT_CALL(d_callback, onAsyncWrite(_, _))
+        .WillRepeatedly(InvokeArgument<1>());
+
+    EXPECT_CALL(d_mockConfirm,
+                conf(msg,
+                     d_routingKey,
+                     rmqt::ConfirmResponse(rmqamqpt::Constants::NOT_ALLOWED,
+                                           "Unknown returned message")))
+        .Times(1);
+
+    bsl::string errorText;
+    int errorCode = 0;
+    const rmqt::ErrorCallback recorder =
+        bdlf::BindUtil::bind(&recordError,
+                             &errorText,
+                             &errorCode,
+                             bdlf::PlaceHolders::_1,
+                             bdlf::PlaceHolders::_2);
+    EXPECT_CALL(*d_retryHandler, errorCallback())
+        .WillRepeatedly(ReturnRef(recorder));
+    EXPECT_CALL(*d_retryHandler, retry(_)).Times(AnyNumber());
+
+    receiveReturn(*d_sendChannel, rmqamqpt::Constants::NO_ROUTE, "no-route");
+    receiveReturnedContent(*d_sendChannel, unknown);
+
+    EXPECT_THAT(errorCode, Eq(rmqamqpt::Constants::NOT_ALLOWED));
+    EXPECT_THAT(errorText, HasSubstr("could not be matched"));
+    EXPECT_THAT(d_sendChannel->inFlight(), Eq(0));
+
+    // Nothing is left for the reconnect to resend, so the cycle cannot start
+    d_sendChannel->reset();
+
+    EXPECT_THAT(d_sendChannel->inFlight(), Eq(0));
+}
+
+TEST_F(SendChannelTests, UnmatchedReturnFailsEveryOutstandingPublish)
+{
+    startupExpectations(*d_sendChannel);
+
+    const bsl::string firstData("first");
+    const rmqt::Message first(bsl::make_shared<bsl::vector<uint8_t> >(
+                                  firstData.begin(), firstData.end()),
+                              "position-1.100.200");
+    const bsl::string secondData("second");
+    const rmqt::Message second(bsl::make_shared<bsl::vector<uint8_t> >(
+                                   secondData.begin(), secondData.end()),
+                               "position-2.200.300");
+
+    publishMessage(*d_sendChannel, first);
+    publishMessage(*d_sendChannel, second);
+    EXPECT_THAT(d_sendChannel->inFlight(), Eq(2));
+
+    const bsl::string unknownData("unknown");
+    const rmqt::Message unknown(bsl::make_shared<bsl::vector<uint8_t> >(
+                                    unknownData.begin(), unknownData.end()),
+                                "position-9.900.900");
+
+    EXPECT_CALL(d_callback, onAsyncWrite(_, _))
+        .WillRepeatedly(InvokeArgument<1>());
+
+    // The first was returned before the unmatched one arrived, so it keeps
+    // the reply the broker actually gave it
+    EXPECT_CALL(
+        d_mockConfirm,
+        conf(first,
+             d_routingKey,
+             rmqt::ConfirmResponse(rmqamqpt::Constants::NO_ROUTE, "no-route")))
+        .Times(1);
+    EXPECT_CALL(d_mockConfirm,
+                conf(second,
+                     d_routingKey,
+                     rmqt::ConfirmResponse(rmqamqpt::Constants::NOT_ALLOWED,
+                                           "Unknown returned message")))
+        .Times(1);
+
+    bsl::string errorText;
+    int errorCode = 0;
+    const rmqt::ErrorCallback recorder =
+        bdlf::BindUtil::bind(&recordError,
+                             &errorText,
+                             &errorCode,
+                             bdlf::PlaceHolders::_1,
+                             bdlf::PlaceHolders::_2);
+    EXPECT_CALL(*d_retryHandler, errorCallback())
+        .WillRepeatedly(ReturnRef(recorder));
+    EXPECT_CALL(*d_retryHandler, retry(_)).Times(AnyNumber());
+
+    receiveReturn(*d_sendChannel, rmqamqpt::Constants::NO_ROUTE, "no-route");
+    receiveReturnedContent(*d_sendChannel, first);
+
+    receiveReturn(*d_sendChannel, rmqamqpt::Constants::NO_ROUTE, "no-route");
+    receiveReturnedContent(*d_sendChannel, unknown);
+
+    EXPECT_THAT(errorText, HasSubstr("2 outstanding publish(es)"));
+    EXPECT_THAT(d_sendChannel->inFlight(), Eq(0));
+}
+
+TEST_F(SendChannelTests, UnmatchedReturnDoesNotChangeTheChannelLifetime)
+{
+    startupExpectations(*d_sendChannel);
+
+    const bsl::string data("payload");
+    const rmqt::Message msg(
+        bsl::make_shared<bsl::vector<uint8_t> >(data.begin(), data.end()),
+        "position-1.100.200");
+
+    publishMessage(*d_sendChannel, msg);
+
+    const size_t before = d_sendChannel->lifetimeId();
+
+    EXPECT_CALL(d_callback, onAsyncWrite(_, _))
+        .WillRepeatedly(InvokeArgument<1>());
+    EXPECT_CALL(d_mockConfirm, conf(_, _, _)).Times(AnyNumber());
+    EXPECT_CALL(*d_retryHandler, retry(_)).Times(AnyNumber());
+
+    bsl::string errorText;
+    int errorCode = 0;
+    const rmqt::ErrorCallback recorder =
+        bdlf::BindUtil::bind(&recordError,
+                             &errorText,
+                             &errorCode,
+                             bdlf::PlaceHolders::_1,
+                             bdlf::PlaceHolders::_2);
+    EXPECT_CALL(*d_retryHandler, errorCallback())
+        .WillRepeatedly(ReturnRef(recorder));
+
+    const bsl::string otherData("something else");
+    const rmqt::Message unknown(bsl::make_shared<bsl::vector<uint8_t> >(
+                                    otherData.begin(), otherData.end()),
+                                "position-9.900.900");
+
+    receiveReturn(*d_sendChannel, rmqamqpt::Constants::NO_ROUTE, "no-route");
+    receiveReturnedContent(*d_sendChannel, unknown);
+
+    // Only a channel close counts as a new lifetime. Bumping it here would
+    // make an in-flight Close-Ok look stale and skip the reconnect.
+    EXPECT_THAT(d_sendChannel->lifetimeId(), Eq(before));
 }
 
 TEST_F(SendChannelTests, BasicReturnMultiAckCorrectlyResponds)
 {
     startupExpectations(*d_sendChannel);
 
-    rmqt::Message msg, msg2;
+    const bsl::string data("payload");
+    const rmqt::Message msg(
+        bsl::make_shared<bsl::vector<uint8_t> >(data.begin(), data.end()));
+    const rmqt::Message msg2(
+        bsl::make_shared<bsl::vector<uint8_t> >(data.begin(), data.end()));
 
     publishMessage(*d_sendChannel, msg);
 
@@ -381,10 +795,71 @@ TEST_F(SendChannelTests, BasicReturnMultiAckCorrectlyResponds)
         .InSequence(seq);
 
     receiveReturn(*d_sendChannel, replyCode, replyText);
-    receiveMessage(*d_sendChannel, msg);
+    receiveReturnedContent(*d_sendChannel, msg);
     receiveAck(*d_sendChannel, 2, true);
 
     EXPECT_THAT(d_sendChannel->inFlight(), Eq(0));
+}
+
+TEST_F(SendChannelTests, OversizedBasicReturnRespondsWithoutClosingChannel)
+{
+    startupExpectations(*d_sendChannel);
+
+    rmqt::Message msg(bsl::make_shared<bsl::vector<uint8_t> >(5, 'a'));
+
+    publishMessage(*d_sendChannel, msg);
+
+    rmqamqpt::Constants::AMQPReplyCode replyCode =
+        rmqamqpt::Constants::NO_ROUTE;
+    bsl::string replyText = "no-route";
+
+    EXPECT_CALL(
+        d_mockConfirm,
+        conf(msg, d_routingKey, rmqt::ConfirmResponse(replyCode, replyText)))
+        .Times(1);
+
+    receiveReturn(*d_sendChannel, replyCode, replyText);
+    d_sendChannel->processReceived(rmqamqp::Message(
+        rmqamqp::OversizeMessage(rmqamqp::OversizeMessage::BODY_TOO_LARGE,
+                                 rmqamqp::Framer::maxContentBodySize() + 1,
+                                 asPublished(msg).properties(),
+                                 rmqt::MessageInternal::guid(msg))));
+    receiveAck(*d_sendChannel, 1);
+
+    EXPECT_THAT(d_sendChannel->inFlight(), Eq(0));
+    EXPECT_THAT(d_sendChannel->state(), Eq(rmqamqp::Channel::READY));
+}
+
+TEST_F(SendChannelTests, OverdeepBasicReturnCorrelatesOnGuidWithoutHeaders)
+{
+    startupExpectations(*d_sendChannel);
+
+    rmqt::Message msg(bsl::make_shared<bsl::vector<uint8_t> >(5, 'a'));
+
+    publishMessage(*d_sendChannel, msg);
+
+    rmqamqpt::Constants::AMQPReplyCode replyCode =
+        rmqamqpt::Constants::NO_ROUTE;
+    bsl::string replyText = "no-route";
+
+    EXPECT_CALL(
+        d_mockConfirm,
+        conf(msg, d_routingKey, rmqt::ConfirmResponse(replyCode, replyText)))
+        .Times(1);
+
+    rmqt::Properties headerlessProperties = msg.properties();
+    headerlessProperties.headers.reset();
+
+    receiveReturn(*d_sendChannel, replyCode, replyText);
+    d_sendChannel->processReceived(rmqamqp::Message(
+        rmqamqp::OversizeMessage(rmqamqp::OversizeMessage::HEADERS_TOO_DEEP,
+                                 5,
+                                 headerlessProperties,
+                                 rmqt::MessageInternal::guid(msg))));
+    receiveAck(*d_sendChannel, 1);
+
+    EXPECT_THAT(d_sendChannel->inFlight(), Eq(0));
+    EXPECT_THAT(d_sendChannel->state(), Eq(rmqamqp::Channel::READY));
 }
 
 TEST_F(SendChannelTests, AckReceivedRemovesMessageFromStoreOutOfOrder)
