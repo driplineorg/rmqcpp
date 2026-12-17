@@ -4,9 +4,22 @@ project(rmq LANGUAGES C CXX)
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 
 option(ENABLE_COMPRESSION "Enable zstd compression support" ON)
+set(RMQCPP_MAX_CONTENT_BODY_SIZE 134217728 CACHE STRING
+    "Maximum content body size in bytes, from 1 to 2147483648 (2 GiB)")
+set(RMQCPP_MAX_HEADER_DEPTH 32 CACHE STRING
+    "Maximum nesting depth of message headers, from 3 to 128")
 
 set(CMAKE_EXPORT_COMPILE_COMMANDS 1)
-enable_testing()
+
+# Derive the default for enabling testing from the selected vcpkg features
+set(rmqcpp_ENABLE_TESTING_DEFAULT ON)
+if(VCPKG_MANIFEST_MODE AND VCPKG_MANIFEST_NO_DEFAULT_FEATURES AND NOT "tests" IN_LIST VCPKG_MANIFEST_FEATURES)
+    set(rmqcpp_ENABLE_TESTING_DEFAULT OFF)
+endif()
+option(rmqcpp_ENABLE_TESTING "Enable testing (requires GTest)" ${rmqcpp_ENABLE_TESTING_DEFAULT})
+if(rmqcpp_ENABLE_TESTING)
+    enable_testing()
+endif()
 
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 

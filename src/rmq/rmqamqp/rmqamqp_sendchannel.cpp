@@ -206,7 +206,6 @@ void SendChannel::readyToPublishMsg(const rmqt::Message& message,
                                     const bsl::string& routingKey,
                                     const rmqt::Mandatory::Value mandatory)
 {
-    // Store and wire share one object, so they cannot disagree on the guid
     const MessageWithRoute toPublish(message, routingKey, mandatory);
 
     if (d_messageStore.insert(d_deliveryCounter, toPublish)) {
@@ -225,7 +224,9 @@ void SendChannel::readyToPublishMsg(const rmqt::Message& message,
         &noopWriteHandler);
 
     d_metricPublisher->publishCounter("published_messages", 1, d_vhostTags);
-    writeMessage(Message(toPublish.message()), &noopWriteHandler);
+
+    writeMessage(Message(rmqt::MessageInternal::onWire(toPublish.message())),
+                 &noopWriteHandler);
 }
 
 void SendChannel::publishPendingMessages()
@@ -267,31 +268,20 @@ void SendChannel::processMessage(const rmqt::Message& message)
         close(rmqamqpt::Constants::UNEXPECTED_FRAME, "Expected BasicReturn");
     }
     else {
-        // The returned content is rebuilt with a guid of its own, so the
-        // publish is found through the header rather than through it
+        // Rebuilt content has a guid of its own, so match on the header
         const bsl::optional<bdlb::Guid> published =
             rmqt::MessageInternal::guidFromHeader(message.properties());
 
         MessageWithRoute storedMsg;
-        uint64_t deliveryTag;
-        if (!published ||
-            !d_messageStore.lookup(*published, &storedMsg, &deliveryTag)) {
-            d_basicReturn.reset();
-            failOutstandingPublishes();
-            close(rmqamqpt::Constants::NOT_ALLOWED, "Unknown returned message");
-        }
-        else {
-            d_returnedTagResponse.insert(bsl::make_pair(
-                deliveryTag,
-                rmqt::ConfirmResponse(d_basicReturn->replyCode(),
-                                      d_basicReturn->replyText())));
-
+        if (recordReturnedMessage(published, &storedMsg)) {
             BALL_LOG_WARN
                 << "Published message was returned by the broker. "
                    "It will not be queued or retried. Returned message: "
                 << message << "Method basic.return: " << *d_basicReturn;
 
-            if (message != storedMsg.message()) {
+            // Not the messages: `rmqt::operator==` compares guids
+            if (message.properties() !=
+                rmqt::MessageInternal::wireProperties(storedMsg.message())) {
                 BALL_LOG_ERROR
                     << "Stored Message: " << storedMsg.message()
                     << " is not equal to returned message: " << message
@@ -300,6 +290,45 @@ void SendChannel::processMessage(const rmqt::Message& message)
             d_basicReturn.reset();
         }
     }
+}
+
+void SendChannel::processOversizeMessage(const OversizeMessage& message)
+{
+    if (!d_basicReturn) {
+        BALL_LOG_ERROR << "Unexpected Content";
+        close(rmqamqpt::Constants::UNEXPECTED_FRAME, "Expected BasicReturn");
+        return;
+    }
+
+    MessageWithRoute storedMsg;
+    if (recordReturnedMessage(message.guid(), &storedMsg)) {
+        BALL_LOG_WARN << "Published message was returned by the broker. "
+                         "It will not be queued or retried. The returned "
+                         "content was discarded: "
+                      << message << " Stored message: " << storedMsg.message()
+                      << " Method basic.return: " << *d_basicReturn;
+        d_basicReturn.reset();
+    }
+}
+
+bool SendChannel::recordReturnedMessage(
+    const bsl::optional<bdlb::Guid>& published,
+    MessageWithRoute* storedMessage)
+{
+    uint64_t deliveryTag;
+    if (!published ||
+        !d_messageStore.lookup(*published, storedMessage, &deliveryTag)) {
+        d_basicReturn.reset();
+        failOutstandingPublishes();
+        close(rmqamqpt::Constants::NOT_ALLOWED, "Unknown returned message");
+        return false;
+    }
+
+    d_returnedTagResponse.insert(
+        bsl::make_pair(deliveryTag,
+                       rmqt::ConfirmResponse(d_basicReturn->replyCode(),
+                                             d_basicReturn->replyText())));
+    return true;
 }
 
 void SendChannel::callbackMessages(

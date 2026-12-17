@@ -15,8 +15,11 @@
 
 #include <rmqamqp_framer.h>
 #include <rmqamqpt_basicproperties.h>
+#include <rmqamqpt_fieldvalue.h>
+#include <rmqamqpt_types.h>
 #include <rmqamqpt_writer.h>
 #include <rmqt_properties.h>
+#include <rmqtestutil_nestedfieldtable.h>
 
 #include <ball_log.h>
 
@@ -43,7 +46,7 @@ void encodeDecode(rmqamqpt::BasicProperties& basicProps)
     BALL_LOG_INFO << "datasize: " << data.size();
 
     EXPECT_THAT(basicProps.decode(&basicProps, data.begin(), data.size()),
-                Eq(true));
+                Eq(rmqamqpt::Types::DECODED));
 }
 
 } // namespace
@@ -526,10 +529,8 @@ TEST(Methods_BasicProperties, FromMessage)
         "myMessageId");
     rmqamqpt::BasicProperties basicProps(msg.properties());
 
-    // 0x2000 is the headers flag: every rmqt::Message carries
-    // rmqt::MessageInternal::k_GUID_HEADER.
-    EXPECT_THAT(basicProps.propertyFlags(), Eq(0x2000 | 0x1000 | 0x0080));
-    EXPECT_TRUE(basicProps.headers());
+    EXPECT_THAT(basicProps.propertyFlags(), Eq(0x1000 | 0x0080));
+    EXPECT_FALSE(basicProps.headers());
     EXPECT_FALSE(basicProps.contentType());
     EXPECT_FALSE(basicProps.contentEncoding());
     EXPECT_THAT(basicProps.deliveryMode().value(),
@@ -562,7 +563,7 @@ TEST(Methods_BasicProperties, TruncatedScalarPropertiesFailToDecode)
         rmqamqpt::BasicProperties basicProps;
         EXPECT_THAT(
             rmqamqpt::BasicProperties::decode(&basicProps, data, sizeof(data)),
-            Eq(false))
+            Eq(rmqamqpt::Types::MALFORMED))
             << "flags: " << flags[i];
     }
 }
@@ -584,7 +585,7 @@ TEST(Methods_BasicProperties, OutOfRangeTimestampKeepsOtherProperties)
     rmqamqpt::BasicProperties basicProps;
     EXPECT_THAT(rmqamqpt::BasicProperties::decode(
                     &basicProps, data.data(), data.size()),
-                Eq(true));
+                Eq(rmqamqpt::Types::DECODED));
 
     EXPECT_FALSE(basicProps.timestamp());
 
@@ -603,7 +604,7 @@ TEST(Methods_BasicProperties, TruncatedHeaderTableLengthFailsToDecode)
     rmqamqpt::BasicProperties basicProps;
     EXPECT_THAT(
         rmqamqpt::BasicProperties::decode(&basicProps, data, sizeof(data)),
-        Eq(false));
+        Eq(rmqamqpt::Types::MALFORMED));
 }
 
 TEST(Methods_BasicProperties, TruncatedFlagsFailToDecode)
@@ -612,8 +613,31 @@ TEST(Methods_BasicProperties, TruncatedFlagsFailToDecode)
 
     rmqamqpt::BasicProperties basicProps;
     EXPECT_THAT(rmqamqpt::BasicProperties::decode(&basicProps, data, 0),
-                Eq(false));
+                Eq(rmqamqpt::Types::MALFORMED));
     EXPECT_THAT(
         rmqamqpt::BasicProperties::decode(&basicProps, data, sizeof(data)),
-        Eq(false));
+        Eq(rmqamqpt::Types::MALFORMED));
+}
+
+TEST(Methods_BasicProperties, HeadersBeyondMaximumDepthKeepOtherProperties)
+{
+    rmqt::Properties properties;
+    properties.headers = rmqtestutil::makeNestedFieldTable(
+        rmqamqpt::FieldValueUtil::maxNestingDepth() + 1);
+    properties.messageId = "message-id";
+
+    bsl::vector<uint8_t> data;
+    rmqamqpt::Writer writer(&data);
+    rmqamqpt::BasicProperties::encode(writer,
+                                      rmqamqpt::BasicProperties(properties));
+
+    rmqamqpt::BasicProperties basicProps;
+    EXPECT_THAT(rmqamqpt::BasicProperties::decode(
+                    &basicProps, data.data(), data.size()),
+                Eq(rmqamqpt::Types::NESTED_TOO_DEEP));
+
+    ASSERT_TRUE(basicProps.headers());
+    EXPECT_TRUE(basicProps.headers().value()->empty());
+    ASSERT_TRUE(basicProps.messageId());
+    EXPECT_THAT(basicProps.messageId().value(), Eq("message-id"));
 }
